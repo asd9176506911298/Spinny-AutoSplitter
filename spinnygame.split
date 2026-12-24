@@ -1,0 +1,260 @@
+// spinnygame (Godot 4.4)
+// start: scene becomes level_manager    reset: scene becomes main_menu
+// split: level.already_won goes false -> true    game time: sum of level elapsed
+state "spinnygame.exe" {
+    scene: String = readScene();
+    info: LevelInfo = readLevelOrLast();
+}
+
+settings {
+    /// On: time from deaths, restarts and abandoned attempts is counted too. Off: only cleared levels.
+    "Count uncleared attempts" => countFailed: false,
+}
+
+struct LevelInfo {
+    level: address,
+    won: bool,
+    elapsed: f64,
+}
+
+/// Offset of the static SceneTree* pointer from the exe base
+let SCENE_TREE = 0x5CB5540
+/// SceneTree::current_scene
+let CURRENT_SCENE = 0x400
+/// Tail element of current_scene's children (HashMapElement): +0x10 name, +0x18 node
+let LAST_CHILD = 0x168
+/// String pointer inside StringName
+let NAME_CHARS = 0x10
+/// Variant size and type ids
+let VARIANT_SIZE = 0x18
+let TYPE_BOOL = 1
+let TYPE_FLOAT = 3
+let TYPE_OBJECT = 24
+
+let ASCII = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+let exeBase: address
+let lastError = ""
+let lastInfo = LevelInfo { level: 0, won: false, elapsed: 0.0 }
+/// Member index cache: 0 = level, 1 = already_won, 2 = timer, 3 = elapsed
+let cacheScript: [address] = [0, 0, 0, 0]
+let cacheIndex: [u64] = [0, 0, 0, 0]
+
+/// Seconds already banked
+let total = 0.0
+/// The current attempt
+let attemptLevel: address = 0
+let attemptElapsed = 0.0
+let attemptClosed = true
+
+/// Print an error only when the message changes
+fn report(message: String) {
+    if message != lastError {
+        lastError = message
+        print(message)
+    }
+}
+
+/// Godot 4 strings are UTF-32; non-ASCII characters are shown as ?
+fn decode(at: address) -> String! {
+    let text = ""
+    for i in 0u64..<64 {
+        let c = process.read<u32>(at.add(i * 4))?
+        if c == 0 {
+            break
+        }
+        let ch = if c >= 32 && c < 127 { ASCII.slice(c - 32, c - 31)? } else { "?" }
+        text = String.concat([text, ch])
+    }
+    return text
+}
+
+/// Read a field that points to a StringName
+fn stringName(field: address) -> String! {
+    let data = process.read<address>(field)?
+    let chars = process.read<address>(data.add(NAME_CHARS))?
+    return decode(chars)?
+}
+
+/// ScriptInstance +0x10 is the owner and must point back to the node; this locates the instance
+fn scriptInstance(node: address) -> address! {
+    for slot in 4u64..<32 {
+        let instance = process.read<address>(node.add(slot * 8)) else continue
+        let owner = process.read<address>(instance.add(0x10)) else continue
+        if owner == node {
+            return instance
+        }
+    }
+    throw "Script instance not found"
+}
+
+/// Find member_indices (HashMap) inside a GDScript and return the member's index.
+/// HashMapElement: +0 next, +0x10 key (StringName), +0x18 value (index)
+fn memberIndex(script: address, member: String) -> u64! {
+    for slot in 8u64..<192 {
+        let element = process.read<address>(script.add(slot * 8)) else continue
+        for _n in 0u32..<64 {
+            if element == 0 {
+                break
+            }
+            let name = stringName(element.add(0x10)) else break
+            if name == member {
+                let index = process.read<u32>(element.add(0x18))?
+                if index < 1024 {
+                    print(`Member {member}: GDScript+{slot * 8}, index={index}`)
+                    return index as u64
+                }
+                break
+            }
+            element = process.read<address>(element) else break
+        }
+    }
+    throw "Member not found"
+}
+
+/// Locate a member's Variant; the type check confirms the members array was found correctly
+fn memberVariant(instance: address, index: u64, expected: u32) -> address! {
+    for slot in 4u64..<16 {
+        let members = process.read<address>(instance.add(slot * 8)) else continue
+        let size = process.read<u32>(members.offset(-8)) else continue
+        if size > 1024 || index >= size as u64 {
+            continue
+        }
+        let variant = members.add(index * VARIANT_SIZE)
+        let kind = process.read<u32>(variant) else continue
+        if kind == expected {
+            return variant
+        }
+    }
+    throw "Member value not found or type mismatch (e.g. level is currently null)"
+}
+
+/// HashMapElement of the active screen under current_scene
+fn sceneElement() -> address! {
+    let tree = process.read<address>(exeBase.add(SCENE_TREE))?
+    let scene = process.read<address>(tree.add(CURRENT_SCENE))?
+    return process.read<address>(scene.add(LAST_CHILD))?
+}
+
+fn readScene() -> String! {
+    let element = sceneElement()?
+    return stringName(element.add(0x10))?
+}
+
+/// Return the Variant address of a member on a node's script
+fn member(node: address, name: String, slot: u32, kind: u32) -> address! {
+    let instance = scriptInstance(node)?
+    let script = process.read<address>(instance.add(0x18))?
+    if cacheScript[slot] != script {
+        cacheIndex[slot] = memberIndex(script, name)?
+        cacheScript[slot] = script
+    }
+    return memberVariant(instance, cacheIndex[slot], kind)?
+}
+
+/// Object Variant: +8 is ObjectID, +0x10 is the pointer
+fn objectMember(node: address, name: String, slot: u32) -> address! {
+    let variant = member(node, name, slot, TYPE_OBJECT)?
+    return process.read<address>(variant.add(0x10))?
+}
+
+fn readLevel() -> LevelInfo! {
+    let element = sceneElement()?
+    let manager = process.read<address>(element.add(0x18))?
+    let level = objectMember(manager, "level", 0)?
+    let won = member(level, "already_won", 1, TYPE_BOOL)?
+    let timerNode = objectMember(manager, "timer", 2)?
+    let elapsed = member(timerNode, "elapsed", 3, TYPE_FLOAT)?
+    return LevelInfo {
+        level,
+        won: process.read<u8>(won.add(8))? != 0,
+        elapsed: process.read<f64>(elapsed.add(8))?,
+    }
+}
+
+/// Empty value outside a level; keep the previous one if a read fails inside a level
+fn readLevelOrLast() -> LevelInfo {
+    let name = readScene() else ""
+    if name != "" && name != "level_manager" {
+        lastInfo = LevelInfo { level: 0, won: false, elapsed: 0.0 }
+        return lastInfo
+    }
+    lastInfo = readLevel() else {
+        report("Failed to read level data")
+        return lastInfo
+    }
+    return lastInfo
+}
+
+/// Close the current attempt (level not cleared)
+fn closeAttempt() {
+    if !attemptClosed && settings.countFailed {
+        total += attemptElapsed
+    }
+    attemptClosed = true
+}
+
+onAttach {
+    let exe = await process.mainModule()
+    exeBase = exe.address
+    lastError = ""
+    lastInfo = LevelInfo { level: 0, won: false, elapsed: 0.0 }
+    cacheScript = [0, 0, 0, 0]
+    print(`Attached to spinnygame.exe, base={exeBase}`)
+}
+
+whileAttached {
+    if current.scene != old.scene {
+        print(`Scene: {old.scene} -> {current.scene}`)
+    }
+
+    let info = current.info
+    if info.level == 0 {
+        closeAttempt()
+        return
+    }
+    // A new level instance, or the timer going back to zero, means a new attempt
+    if info.level != attemptLevel || info.elapsed + 0.5 < attemptElapsed {
+        closeAttempt()
+        attemptLevel = info.level
+        attemptElapsed = 0.0
+        attemptClosed = false
+    }
+    if !attemptClosed {
+        attemptElapsed = info.elapsed
+        if info.won {
+            total += info.elapsed
+            attemptClosed = true
+            print(`Level cleared: elapsed={info.elapsed}, total={total}`)
+        }
+    }
+}
+
+onStart {
+    total = 0.0
+    attemptLevel = 0
+    attemptElapsed = 0.0
+    attemptClosed = true
+}
+
+start {
+    return old.scene != "level_manager" && current.scene == "level_manager"
+}
+
+split {
+    return !old.info.won && current.info.won
+}
+
+reset {
+    return old.scene != "main_menu" && current.scene == "main_menu"
+}
+
+// Pause LiveSplit's own game time and use only the value computed below
+isLoading {
+    return true
+}
+
+gameTime {
+    let live = if attemptClosed { 0.0 } else { attemptElapsed }
+    return Duration.fromSeconds(total + live)
+}
