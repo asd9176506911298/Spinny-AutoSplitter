@@ -17,8 +17,17 @@ struct LevelInfo {
     elapsed: f64,
 }
 
-/// Offset of the static SceneTree* pointer from the exe base
-let SCENE_TREE = 0x5CB5540
+/// Fallback if every signature fails: offset of the static SceneTree* pointer (current build only)
+let SCENE_TREE_FALLBACK = 0x5CB5540
+
+/// An instruction that references the static SceneTree* through a RIP-relative displacement
+struct Candidate {
+    pattern: Signature,
+    /// Bytes from the match to the 4-byte displacement
+    disp: u64,
+    /// Instruction bytes after the displacement (an immediate operand)
+    tail: u64,
+}
 /// SceneTree::current_scene
 let CURRENT_SCENE = 0x400
 /// Tail element of current_scene's children (HashMapElement): +0x10 name, +0x18 node
@@ -33,7 +42,8 @@ let TYPE_OBJECT = 24
 
 let ASCII = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
 
-let exeBase: address
+/// Address of the static variable that holds SceneTree*
+let sceneTreeSlot: address
 let lastError = ""
 let lastInfo = LevelInfo { level: 0, won: false, elapsed: 0.0 }
 /// Member index cache: 0 = level, 1 = already_won, 2 = timer, 3 = elapsed
@@ -131,7 +141,7 @@ fn memberVariant(instance: address, index: u64, expected: u32) -> address! {
 
 /// HashMapElement of the active screen under current_scene
 fn sceneElement() -> address! {
-    let tree = process.read<address>(exeBase.add(SCENE_TREE))?
+    let tree = process.read<address>(sceneTreeSlot)?
     let scene = process.read<address>(tree.add(CURRENT_SCENE))?
     return process.read<address>(scene.add(LAST_CHILD))?
 }
@@ -194,13 +204,44 @@ fn closeAttempt() {
     attemptClosed = true
 }
 
+/// Try each signature once over the whole exe, then fall back to the hardcoded offset
+fn findSceneTreeSlot(base: address, size: u64) -> async address {
+    let candidates = [
+        // mov [SceneTree], rbx
+        Candidate { pattern: sig"48 89 1D ?? ?? ?? ?? E9 ?? ?? ?? ?? 0F 1F 40 ?? 48 89 57", disp: 3, tail: 0 },
+        // cmp [SceneTree], rbx
+        Candidate { pattern: sig"48 39 1D ?? ?? ?? ?? 0F 84 ?? ?? ?? ?? 48 8B 8B ?? ?? ?? ?? 48 85 C9 0F 84", disp: 3, tail: 0 },
+        // cmp qword [SceneTree], 0
+        Candidate { pattern: sig"48 83 3D ?? ?? ?? ?? ?? 48 C7 83 ?? ?? ?? ?? ?? ?? ?? ?? 48 89 BB", disp: 3, tail: 1 },
+        // mov qword [SceneTree], 0
+        Candidate { pattern: sig"48 C7 05 ?? ?? ?? ?? ?? ?? ?? ?? E9 ?? ?? ?? ?? 85 C0", disp: 3, tail: 4 },
+    ]
+    for index in 0u32..<4 {
+        let candidate = candidates[index]
+        let found = await process.scanOnce(base, size, candidate.pattern)
+        match found {
+            Some(hit) => {
+                let target = process.readRelative32(hit.add(candidate.disp)) else continue
+                let slot = target.add(candidate.tail)
+                let offset = (slot - base) as u64
+                let hex = offset.toString(16) else "?"
+                print(`SceneTree found by signature {index}: exe+0x{hex}`)
+                return slot
+            },
+            None => print(`Signature {index} not found`),
+        }
+    }
+    print("All signatures failed, using the hardcoded offset")
+    return base.add(SCENE_TREE_FALLBACK)
+}
+
 onAttach {
     let exe = await process.mainModule()
-    exeBase = exe.address
+    sceneTreeSlot = await findSceneTreeSlot(exe.address, exe.size)
     lastError = ""
     lastInfo = LevelInfo { level: 0, won: false, elapsed: 0.0 }
     cacheScript = [0, 0, 0, 0]
-    print(`Attached to spinnygame.exe, base={exeBase}`)
+    print(`Attached to spinnygame.exe, base={exe.address}`)
 }
 
 whileAttached {
